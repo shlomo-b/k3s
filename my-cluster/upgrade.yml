@@ -1,0 +1,344 @@
+---
+# Rolling K3s upgrade: one node at a time, masters first, stops on the first failure.
+# It only replaces the k3s binary. Service files, tokens and flags are not touched.
+#
+# 1) Checks, etcd snapshot and binary download only (no restarts):
+#      ansible-playbook -i hosts.ini upgrade.yml --tags preflight
+# 2) Upgrade:
+#      ansible-playbook -i hosts.ini upgrade.yml
+# Next version: change k3s_version below, one minor version at a time:
+#      v1.33.13+k3s2 -> v1.34.13+k3s1 -> v1.35.12+k3s1 -> v1.36.8+k3s1
+#
+# Safe to re-run: nodes already on the target version are skipped.
+
+- name: Pre-flight checks
+  hosts: k3s_cluster
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  tags: preflight
+  vars: &upgrade_vars
+    k3s_version: "v1.36.8+k3s1"
+    cilium_namespace: cilium-network-policy
+    # Must be longer than the slowest pod shutdown (Loki and Prometheus may take 300s)
+    drain_timeout: 900s
+    k3s_bin: /usr/local/bin/k3s
+    staging_dir: /opt/k3s-upgrade
+    k3s_url: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_version }}"
+    target_ver: "{{ k3s_version | regex_replace('^v|\\+.*$', '') }}"
+    node_name: "{{ ansible_facts['hostname'] | lower }}"
+    k3s_service: "{{ 'k3s' if inventory_hostname in groups['master'] else 'k3s-node' }}"
+    # Run kubectl on a master that is not the node being upgraded
+    kube_host: "{{ groups['master'] | difference([inventory_hostname]) | first }}"
+  tasks:
+    - name: Check the basic requirements
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - k3s_version is match('^v1\.[0-9]+\.[0-9]+\+k3s[0-9]+$')
+          - groups['master'] | length >= 3
+          - ansible_facts['architecture'] == 'x86_64'
+        fail_msg: "Needs a version like v1.32.13+k3s1, 3 masters and x86_64 nodes. --check is not supported."
+        quiet: true
+
+    - name: Read the version of every node in the cluster
+      ansible.builtin.command:
+        argv:
+          - "{{ k3s_bin }}"
+          - kubectl
+          - get
+          - nodes
+          - -o
+          - 'jsonpath={.items[*].status.nodeInfo.kubeletVersion}'
+      register: cluster_versions
+      delegate_to: "{{ kube_host }}"
+      run_once: true
+      changed_when: false
+
+    - name: Check that no minor version is skipped and nothing is downgraded
+      ansible.builtin.assert:
+        that:
+          - from_ver is version(target_ver, '<=')
+          - (target_ver.split('.')[1] | int) - (from_ver.split('.')[1] | int) <= 1
+          # etcd 3.6 (K3s 1.33+) must be reached from the last 1.32 release
+          - not (from_ver is version('1.32.13', '<') and target_ver is version('1.33', '>='))
+        fail_msg: "Cannot go from {{ item }} to {{ k3s_version }}. Upgrade one minor version at a time."
+        quiet: true
+      vars:
+        from_ver: "{{ item | regex_replace('^v|\\+.*$', '') }}"
+      loop: "{{ cluster_versions.stdout.split() | unique }}"
+      run_once: true
+
+    - name: Check that this node is Ready
+      ansible.builtin.command:
+        argv:
+          - "{{ k3s_bin }}"
+          - kubectl
+          - get
+          - node
+          - "{{ node_name }}"
+          - -o
+          - 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+      register: preflight_ready
+      delegate_to: "{{ kube_host }}"
+      changed_when: false
+      failed_when: preflight_ready.rc != 0 or preflight_ready.stdout != 'True'
+
+    - name: Check that the k3s service is running
+      ansible.builtin.command: "systemctl is-active {{ k3s_service }}"
+      changed_when: false
+
+    - name: Check that Cilium is healthy
+      ansible.builtin.command: >-
+        {{ k3s_bin }} kubectl -n {{ cilium_namespace }} rollout status daemonset/cilium --timeout=60s
+      delegate_to: "{{ kube_host }}"
+      run_once: true
+      changed_when: false
+
+    - name: Create the staging directory
+      ansible.builtin.file:
+        path: "{{ staging_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download the new k3s binary (not installed yet)
+      ansible.builtin.get_url:
+        url: "{{ k3s_url }}/k3s"
+        checksum: "sha256:{{ k3s_url }}/sha256sum-amd64.txt"
+        dest: "{{ staging_dir }}/k3s-{{ k3s_version }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Take an etcd snapshot
+      ansible.builtin.command: >-
+        {{ k3s_bin }} etcd-snapshot save --name before-{{ k3s_version | replace('+', '-') }}
+      delegate_to: "{{ groups['master'][0] }}"
+      run_once: true
+      changed_when: true
+
+- name: Upgrade masters one at a time
+  hosts: master
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  tags: upgrade
+  vars: *upgrade_vars
+  tasks: &upgrade_tasks
+    - name: Read this node's current version
+      ansible.builtin.command:
+        argv:
+          - "{{ k3s_bin }}"
+          - kubectl
+          - get
+          - node
+          - "{{ node_name }}"
+          - -o
+          - 'jsonpath={.status.nodeInfo.kubeletVersion} {.spec.unschedulable}'
+      register: node_state
+      delegate_to: "{{ kube_host }}"
+      changed_when: false
+
+    # A node left cordoned by a failed run is processed again
+    - name: Decide if this node needs the upgrade
+      ansible.builtin.set_fact:
+        current_version: "{{ node_state.stdout.split() | first }}"
+        needs_upgrade: "{{ node_state.stdout | trim != k3s_version }}"
+
+    - name: Upgrade this node
+      when: needs_upgrade | bool
+      block:
+        - name: Check that all masters and their etcd are healthy
+          ansible.builtin.command: "{{ k3s_bin }} kubectl get --raw /readyz"
+          register: masters_ready
+          until: masters_ready.rc == 0 and masters_ready.stdout | trim == 'ok'
+          retries: 30
+          delay: 10
+          loop: "{{ groups['master'] }}"
+          delegate_to: "{{ item }}"
+          changed_when: false
+
+        - name: Read the versions of the masters
+          ansible.builtin.command:
+            argv:
+              - "{{ k3s_bin }}"
+              - kubectl
+              - get
+              - nodes
+              - -l
+              - node-role.kubernetes.io/control-plane=true
+              - -o
+              - 'jsonpath={.items[*].status.nodeInfo.kubeletVersion}'
+          register: master_versions
+          delegate_to: "{{ kube_host }}"
+          changed_when: false
+
+        - name: Check that all masters are upgraded before any worker
+          ansible.builtin.assert:
+            that: master_versions.stdout.split() | unique == [k3s_version]
+            fail_msg: "Upgrade all masters to {{ k3s_version }} before the workers."
+            quiet: true
+          when: inventory_hostname not in groups['master']
+
+        - name: Check that the new binary was downloaded
+          ansible.builtin.stat:
+            path: "{{ staging_dir }}/k3s-{{ k3s_version }}"
+          register: staged_binary
+          failed_when: not staged_binary.stat.exists
+
+        - name: Keep a copy of the current binary
+          ansible.builtin.copy:
+            src: "{{ k3s_bin }}"
+            dest: "{{ staging_dir }}/k3s-{{ current_version }}"
+            remote_src: true
+            force: false
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Drain the node
+          ansible.builtin.command: >-
+            {{ k3s_bin }} kubectl drain {{ node_name }}
+            --ignore-daemonsets --delete-emptydir-data --timeout={{ drain_timeout }}
+          delegate_to: "{{ kube_host }}"
+          changed_when: true
+
+        - name: Install the new k3s binary
+          ansible.builtin.copy:
+            src: "{{ staging_dir }}/k3s-{{ k3s_version }}"
+            dest: "{{ k3s_bin }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0755"
+
+        # Not the systemd module: with -v it prints the service settings, including the cluster token
+        - name: Restart k3s # noqa command-instead-of-module
+          ansible.builtin.command: "systemctl restart {{ k3s_service }}"
+          changed_when: true
+          timeout: 600
+
+        - name: Wait for this master's API and etcd
+          ansible.builtin.command: "{{ k3s_bin }} kubectl get --raw /readyz"
+          register: local_ready
+          until: local_ready.rc == 0 and local_ready.stdout | trim == 'ok'
+          retries: 60
+          delay: 5
+          changed_when: false
+          when: inventory_hostname in groups['master']
+
+        - name: Wait until the node reports the new version
+          ansible.builtin.command:
+            argv:
+              - "{{ k3s_bin }}"
+              - kubectl
+              - get
+              - node
+              - "{{ node_name }}"
+              - -o
+              - 'jsonpath={.status.nodeInfo.kubeletVersion}'
+          register: new_version
+          until: new_version.rc == 0 and new_version.stdout == k3s_version
+          retries: 60
+          delay: 5
+          delegate_to: "{{ kube_host }}"
+          changed_when: false
+
+        # K3s moves to a new versioned bin directory, so Cilium must install its CNI plugin again
+        - name: Restart the Cilium pod on this node
+          ansible.builtin.command: >-
+            {{ k3s_bin }} kubectl -n {{ cilium_namespace }} delete pod
+            -l k8s-app=cilium --field-selector spec.nodeName={{ node_name }} --timeout=120s
+          delegate_to: "{{ kube_host }}"
+          changed_when: true
+
+        - name: Wait for the Cilium pod
+          ansible.builtin.command:
+            argv:
+              - "{{ k3s_bin }}"
+              - kubectl
+              - -n
+              - "{{ cilium_namespace }}"
+              - get
+              - pods
+              - -l
+              - k8s-app=cilium
+              - --field-selector
+              - "spec.nodeName={{ node_name }}"
+              - -o
+              - 'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}'
+          register: cilium_ready
+          until: cilium_ready.rc == 0 and cilium_ready.stdout == 'True'
+          retries: 60
+          delay: 5
+          delegate_to: "{{ kube_host }}"
+          changed_when: false
+
+        - name: Check that the Cilium CNI plugin is installed
+          ansible.builtin.stat:
+            path: /var/lib/rancher/k3s/data/current/bin/cilium-cni
+          register: cilium_cni
+          until: cilium_cni.stat.exists
+          retries: 12
+          delay: 5
+
+        - name: Wait for the node to be Ready
+          ansible.builtin.command: >-
+            {{ k3s_bin }} kubectl wait node/{{ node_name }} --for=condition=Ready --timeout=300s
+          delegate_to: "{{ kube_host }}"
+          changed_when: false
+
+        - name: Uncordon the node
+          ansible.builtin.command: "{{ k3s_bin }} kubectl uncordon {{ node_name }}"
+          delegate_to: "{{ kube_host }}"
+          changed_when: true
+
+        # Pods with local-path volumes can only start again on their own node
+        - name: Wait until no pod in the cluster is Pending
+          ansible.builtin.command: >-
+            {{ k3s_bin }} kubectl get pods -A --field-selector status.phase=Pending -o name
+          register: pending_pods
+          until: pending_pods.rc == 0 and pending_pods.stdout | trim == ''
+          retries: 60
+          delay: 10
+          delegate_to: "{{ kube_host }}"
+          changed_when: false
+
+      rescue:
+        - name: Stop the upgrade
+          ansible.builtin.fail:
+            msg: >-
+              Upgrade stopped at {{ node_name }}, task "{{ ansible_failed_task.name }}".
+              No other node will be touched. The node may still be cordoned.
+              Check it with: kubectl get nodes; journalctl -u {{ k3s_service }} -n 100.
+              After fixing the problem, run the same command again.
+
+- name: Upgrade workers one at a time
+  hosts: node
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  tags: upgrade
+  vars: *upgrade_vars
+  tasks: *upgrade_tasks
+
+- name: Show the result
+  hosts: master
+  become: true
+  gather_facts: false
+  tags: upgrade
+  tasks:
+    - name: Read the nodes
+      ansible.builtin.command: /usr/local/bin/k3s kubectl get nodes -o wide
+      register: final_nodes
+      run_once: true
+      changed_when: false
+
+    - name: Show the nodes
+      ansible.builtin.debug:
+        var: final_nodes.stdout_lines
+      run_once: true

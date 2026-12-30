@@ -9,3 +9,8 @@ k3s-IPs.md
 
 # Ignore all.yaml
 all.yaml
+
+# Ignore how to add node and master.md
+how to add node and master.md
+
+etcd

@@ -12,32 +12,54 @@
   hosts: k3s_cluster
   gather_facts: true
   vars:
-    k3s_version: "v1.32.6+k3s1"
+    k3s_version: "v1.36.8+k3s1"
   roles:
     - role: prereq
       become: true
     - role: download
       become: true
 
-# - name: Setup k3s servers
-#   hosts: master
-#   environment: "{{ proxy_env | default({}) }}"
-#   vars:
-#     apiserver_endpoint: "10.0.11.230"
-#     k3s_token: "some-SUPER-DEDEUPER-secret-password"
-#     server_init_args: "--tls-san 10.0.11.230 --disable traefik"
-#   roles:
-#     - role: k3s_server
-#       become: true
+- name: Get cluster token from first master if cluster already exists
+  # Not only "master": with --limit <new worker> this play must still run
+  hosts: k3s_cluster
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Check if node-token exists on first master
+      ansible.builtin.stat:
+        path: /var/lib/rancher/k3s/server/node-token
+      delegate_to: "{{ groups['master'][0] }}"
+      run_once: true
+      register: token_file
+
+    - name: Read node-token from first master
+      ansible.builtin.slurp:
+        src: /var/lib/rancher/k3s/server/node-token
+      delegate_to: "{{ groups['master'][0] }}"
+      run_once: true
+      register: cluster_node_token
+      when: token_file.stat.exists
+
+    - name: Set cluster token from existing cluster
+      ansible.builtin.set_fact:
+        k3s_token: "{{ cluster_node_token.content | b64decode | regex_replace('\n', '') }}"
+      delegate_to: "{{ groups['master'][0] }}"
+      delegate_facts: true
+      run_once: true
+      when: token_file.stat.exists
 
 - name: Setup k3s servers
   hosts: master
   environment: "{{ proxy_env | default({}) }}"
   vars:
     apiserver_endpoint: "10.90.100.230"
-    k3s_token: "some-SUPER-DEDEUPER-secret-password"
-    server_init_args: "--cluster-init --tls-san 10.90.100.230 --disable=traefik --disable=metrics-server --flannel-backend=none --disable-network-policy"
-    extra_server_args: ""
+    k3s_token: "{{ hostvars[groups['master'][0]]['k3s_token'] | default('some-SUPER-DEDEUPER-secret-password') }}"
+    cluster_exists: "{{ hostvars[groups['master'][0]]['k3s_token'] is defined }}"
+    k3s_skip_existing_master: "{{ inventory_hostname == groups['master'][0] and cluster_exists }}"
+    k3s_join_existing_cluster: "{{ inventory_hostname != groups['master'][0] and cluster_exists }}"
+    retry_count: 45
+    retry_delay: 15
+    extra_server_args: "--tls-san 10.90.100.230 --disable=traefik --disable=metrics-server --flannel-backend=none --disable-network-policy"
   roles:
     - role: k3s_server
       become: true
@@ -47,7 +69,7 @@
   environment: "{{ proxy_env | default({}) }}"
   vars:
     apiserver_endpoint: "10.90.100.230"
-    k3s_token: "some-SUPER-DEDEUPER-secret-password"
+    k3s_token: "{{ hostvars[groups['master'][0]]['k3s_token'] | default('some-SUPER-DEDEUPER-secret-password') }}"
   roles:
     - role: k3s_agent
       become: true
@@ -71,4 +93,4 @@
         src: "{{ ansible_user_dir }}/.kube/config"
         dest: ./kubeconfig
         flat: true
-      when: ansible_hostname == hostvars[groups[group_name_master | default('master')][0]]['ansible_hostname']
+      when: inventory_hostname == groups[group_name_master | default('master')][0]

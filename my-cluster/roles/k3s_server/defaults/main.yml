@@ -27,12 +27,17 @@ retry_count: 20
 
 # yamllint disable rule:line-length
 server_init_args: >-
-  {% if groups[group_name_master | default('master')] | length > 1 %}
-    {% if ansible_hostname == hostvars[groups[group_name_master | default('master')][0]]['ansible_hostname'] %}
+  {% set master_group = groups[group_name_master | default('master')] %}
+  {% set first_master = master_group[0] %}
+  {% if master_group | length > 1 %}
+    {% if inventory_hostname == first_master %}
       --cluster-init
     {% else %}
-      --server https://{{ hostvars[groups[group_name_master | default('master')][0]].k3s_node_ip | split(",") | first | ansible.utils.ipwrap }}:6443
+      --server https://{{ hostvars[first_master].ansible_host | default(first_master) | ansible.utils.ipwrap }}:6443
     {% endif %}
+    --token {{ k3s_token }}
+  {% elif master_group | length == 1 %}
+    --cluster-init
     --token {{ k3s_token }}
   {% endif %}
   {{ extra_server_args }}

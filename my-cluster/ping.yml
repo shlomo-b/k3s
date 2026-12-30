@@ -31,3 +31,26 @@
 
 # command to run playbook to reset k3s:
 # ansible-playbook reset.yml -i hosts.ini -vvv
+
+# before upgrade the cluster run(if you using chaos-mesh kill-pods):
+#  kubectl delete workflow app-pod-kill-w74sj -n chaos-mesh
+#
+# upgrade cluster:
+#   1. save the etcd snapshot of master
+#   2. upgrade.yml > line 21 > k3s_version: "v1.36.8+k3s1" > change the version to the next one that you want
+#   3. run the playbook:
+#     1.What does the preflight check?
+#       It checks that:
+#       the version format is correct, there are at least 3 masters, and all nodes are x86_64
+#       you don't skip a minor version (1.36 → 1.38) or downgrade
+#       every node is Ready and its K3s service is running
+#       the Cilium pods are ready
+#       Then it prepares the upgrade:
+#       downloads the new K3s file to every node and verifies its checksum
+#       saves an etcd snapshot on master
+#       If anything fails, it stops. -vvv shows more detail, and tee saves the output to a log file.
+#      command to run the preflight check:
+#       ansible-playbook -i hosts.ini upgrade.yml --tags preflight -vvv 2>&1 | tee /tmp/k3s-preflight-1.36.log
+#
+#     2. command to run the upgrade after the preflight check is successful:
+#         ansible-playbook -i hosts.ini upgrade.yml -vvv 2>&1 | tee /tmp/k3s-upgrade-1.36.log
